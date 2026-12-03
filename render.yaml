@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: my-messenger
+    runtime: node
+    plan: free
+    buildCommand: echo ok
+    startCommand: node --no-warnings server.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: 22.12.0

@@ -1,0 +1,9 @@
+{
+  "name": "messenger-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Messenger backend (zero dependencies, Node 22+)",
+  "main": "server.js",
+  "scripts": { "start": "node --no-warnings server.js", "test": "node --no-warnings test.js" },
+  "engines": { "node": ">=22.5" }
+}
