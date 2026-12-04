@@ -42,13 +42,21 @@ CREATE TABLE IF NOT EXISTS reactions(
   PRIMARY KEY(message_id, user_id, emoji));
 `);
 
+db.exec(`
+CREATE TABLE IF NOT EXISTS numbers(
+  phone TEXT PRIMARY KEY, tg_id INTEGER UNIQUE NOT NULL, kind TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS codes(
+  phone TEXT PRIMARY KEY, salt TEXT NOT NULL, code_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
+`);
+if (!db.prepare('PRAGMA table_info(users)').all().some((c) => c.name === 'phone')) db.exec('ALTER TABLE users ADD COLUMN phone TEXT');
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone ON users(phone)');
+
 // ---------- helpers ----------
 const now = () => Date.now();
 const q = (sql) => db.prepare(sql);
 class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 const bad = (m) => new HttpError(400, m);
 
-function hashPassword(pw, salt) { return crypto.scryptSync(pw, salt, 32).toString('hex'); }
 function newToken() { return crypto.randomBytes(32).toString('hex'); }
 
 const KINDS = new Set(['text', 'photo', 'file', 'voice', 'sticker']);
@@ -166,6 +174,140 @@ function makeChat(type, title, ownerId, memberIds, username, description) {
   return id;
 }
 
+// ---------- Telegram bot: virtual numbers + login codes ----------
+const BOT_TOKEN = process.env.BOT_TOKEN || '';
+let BOT_USERNAME = (process.env.BOT_USERNAME || '').replace(/^@/, '');
+const PUBLIC_URL = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/+$/, '');
+const TG_SECRET = BOT_TOKEN ? crypto.createHash('sha256').update('wh:' + BOT_TOKEN).digest('hex').slice(0, 48) : 'dev';
+const TG_PATH = '/tg/' + TG_SECRET;
+const AUTH_RATE_LIMIT = Number(process.env.AUTH_RATE_LIMIT || 20);
+const CODE_COOLDOWN_MS = Number(process.env.CODE_COOLDOWN_MS ?? 30000);
+const outbox = []; // dev mode (no BOT_TOKEN): messages "sent" by the bot land here
+
+const rnd = (n) => crypto.randomInt(n);
+const rdigits = (n) => Array.from({ length: n }, () => rnd(10)).join('');
+const pick = (a) => a[rnd(a.length)];
+const NUMBER_KINDS = {
+  us: { label: '🇺🇸 США (+1)', cc: '1', gen: () => '1' + (2 + rnd(8)) + rdigits(2) + (2 + rnd(8)) + rdigits(6) },
+  gb: { label: '🇬🇧 Великобритания (+44)', cc: '44', gen: () => '447' + rdigits(9) },
+  de: { label: '🇩🇪 Германия (+49)', cc: '49', gen: () => '4915' + rnd(10) + rdigits(8) },
+  ua: { label: '🇺🇦 Украина (+380)', cc: '380', gen: () => '380' + pick(['50', '63', '66', '67', '68', '73', '93', '95', '96', '97', '98', '99']) + rdigits(7) },
+};
+
+function fmtPhone(d) {
+  if (!d) return '';
+  if (d.length === 11 && d[0] === '1') return `+1 (${d.slice(1, 4)}) ${d.slice(4, 7)}-${d.slice(7)}`;
+  const k = Object.values(NUMBER_KINDS).find((x) => x.cc !== '1' && d.startsWith(x.cc));
+  if (!k) return '+' + d;
+  return `+${k.cc} ` + d.slice(k.cc.length).replace(/(\d{3})(?=\d)/g, '$1 ');
+}
+function normPhone(s) {
+  let d = String(s || '').replace(/\D/g, '');
+  if (d.startsWith('00')) d = d.slice(2);
+  if (d.length === 10) d = '1' + d;
+  return d;
+}
+
+async function tg(method, payload) {
+  if (!BOT_TOKEN) {
+    outbox.push({ method, payload });
+    if (outbox.length > 200) outbox.shift();
+    if (process.env.NODE_ENV !== 'test') console.log('[bot-dev]', method, JSON.stringify(payload));
+    return { ok: true, result: {} };
+  }
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!d.ok) console.error('telegram', method, d.description || r.status);
+    return d;
+  } catch (e) {
+    console.error('telegram', method, 'network error');
+    return { ok: false };
+  }
+}
+const sendText = (chat, text, extra = {}) => tg('sendMessage', { chat_id: chat, text, parse_mode: 'HTML', ...extra });
+
+function numberText(phone) {
+  return `Ваш виртуальный номер:\n<code>${fmtPhone(phone)}</code>\n\nВведите его на экране входа в мессенджере. Код для входа я пришлю сюда.` +
+    (PUBLIC_URL ? `\n\nМессенджер: ${PUBLIC_URL}` : '');
+}
+const myNumber = (tgId) => db.prepare('SELECT phone FROM numbers WHERE tg_id=?').get(tgId);
+
+async function botMenu(chatId, fromId) {
+  const mine = myNumber(fromId);
+  if (mine) return sendText(chatId, numberText(mine.phone));
+  return sendText(chatId, 'Привет! Я выдаю виртуальный номер для входа в мессенджер. Бесплатно, один номер на один аккаунт Telegram.\n\nВыберите тип номера:', {
+    reply_markup: { inline_keyboard: Object.entries(NUMBER_KINDS).map(([k, v]) => [{ text: v.label, callback_data: 'num:' + k }]) },
+  });
+}
+async function issueNumber(chatId, fromId, kind) {
+  if (myNumber(fromId)) return sendText(chatId, numberText(myNumber(fromId).phone));
+  const K = NUMBER_KINDS[kind];
+  if (!K) return botMenu(chatId, fromId);
+  for (let i = 0; i < 50; i++) {
+    const phone = K.gen();
+    try {
+      db.prepare('INSERT INTO numbers(phone,tg_id,kind,created_at) VALUES(?,?,?,?)').run(phone, fromId, kind, now());
+      return sendText(chatId, numberText(phone));
+    } catch { if (myNumber(fromId)) break; }
+  }
+  const mine = myNumber(fromId);
+  return mine ? sendText(chatId, numberText(mine.phone)) : sendText(chatId, 'Не удалось выдать номер, попробуйте ещё раз: /start');
+}
+
+async function handleUpdate(u) {
+  const cb = u && u.callback_query, msg = u && u.message;
+  if (cb && cb.message && cb.message.chat.type === 'private') {
+    await tg('answerCallbackQuery', { callback_query_id: cb.id });
+    const data = String(cb.data || '');
+    if (data.startsWith('num:')) await issueNumber(cb.message.chat.id, cb.from.id, data.slice(4));
+    return;
+  }
+  if (msg && msg.from && msg.chat && msg.chat.type === 'private') await botMenu(msg.chat.id, msg.from.id);
+}
+
+const codeHash = (phone, code, salt) => crypto.createHash('sha256').update(`${salt}:${phone}:${code}`).digest('hex');
+const sendLog = new Map(); // phone -> timestamps of recently sent codes
+async function sendLoginCode(phone) {
+  const n = db.prepare('SELECT tg_id FROM numbers WHERE phone=?').get(phone);
+  if (!n) throw new HttpError(404, 'Такого номера нет. Получите номер в Telegram-боте.');
+  const t = now();
+  const log = (sendLog.get(phone) || []).filter((x) => t - x < 3600_000);
+  if (log.length && t - log[log.length - 1] < CODE_COOLDOWN_MS) throw new HttpError(429, 'Подождите немного перед повторной отправкой кода');
+  if (log.length >= 10) throw new HttpError(429, 'Слишком много кодов, попробуйте позже');
+  const code = String(crypto.randomInt(100000, 1000000));
+  const salt = crypto.randomBytes(8).toString('hex');
+  db.prepare('INSERT OR REPLACE INTO codes(phone,salt,code_hash,expires_at,attempts) VALUES(?,?,?,?,0)').run(phone, salt, codeHash(phone, code, salt), t + 5 * 60_000);
+  const r = await sendText(n.tg_id, `Код для входа: <code>${code}</code>\nДействует 5 минут. Никому его не сообщайте.`);
+  if (!r.ok) {
+    db.prepare('DELETE FROM codes WHERE phone=?').run(phone);
+    throw new HttpError(502, 'Не удалось отправить код. Откройте бота в Telegram и нажмите /start');
+  }
+  log.push(t); sendLog.set(phone, log);
+}
+
+function userByPhone(phone) { return db.prepare('SELECT * FROM users WHERE phone=?').get(phone); }
+function createUserForPhone(phone, name) {
+  let username;
+  for (;;) { username = 'user' + rdigits(8); if (!db.prepare('SELECT 1 FROM users WHERE username=?').get(username)) break; }
+  const info = db.prepare("INSERT INTO users(username,display_name,salt,pass_hash,created_at,phone) VALUES(?,?,'','',?,?)").run(username, name, now(), phone);
+  const uid = Number(info.lastInsertRowid);
+  makeChat('private', null, uid, []); // "Saved Messages"
+  return userById(uid);
+}
+const meView = (u) => ({ ...publicUser(u), phone: fmtPhone(u.phone) });
+
+async function initBot() {
+  if (!BOT_TOKEN) { console.warn('WARNING: BOT_TOKEN is not set. Bot runs in dev mode, login codes are printed to the console.'); return; }
+  const me = await tg('getMe', {});
+  if (me.ok && me.result) BOT_USERNAME = me.result.username || BOT_USERNAME;
+  if (!PUBLIC_URL) { console.warn('WARNING: PUBLIC_URL is not set, webhook not registered'); return; }
+  const r = await tg('setWebhook', { url: PUBLIC_URL + TG_PATH, secret_token: TG_SECRET, allowed_updates: ['message', 'callback_query'] });
+  console.log('Bot @' + BOT_USERNAME + ', webhook ' + (r.ok ? 'registered' : 'FAILED'));
+}
+
 // ---------- routing ----------
 const routes = [];
 function route(method, pattern, handler, { auth = true, raw = false } = {}) {
@@ -176,43 +318,53 @@ function route(method, pattern, handler, { auth = true, raw = false } = {}) {
 const esc = (s) => String(s).replace(/[\\%_]/g, (c) => '\\' + c);
 const intParam = (v) => { const n = Number(v); if (!Number.isInteger(n) || n <= 0) throw bad('bad id'); return n; };
 
-route('POST', '/api/register', (ctx) => {
-  const { username, password, display_name } = ctx.body;
-  if (!/^[a-zA-Z][a-zA-Z0-9_]{2,31}$/.test(username || '')) throw bad('username: 3-32 chars, letters/digits/_, starts with a letter');
-  if (typeof password !== 'string' || password.length < 6) throw bad('password must be at least 6 chars');
-  const name = String(display_name || username).trim().slice(0, 64);
-  if (!name) throw bad('display_name required');
-  if (q('SELECT 1 FROM users WHERE username=?').get(username)) throw new HttpError(409, 'username taken');
-  const salt = crypto.randomBytes(16).toString('hex');
-  const info = q('INSERT INTO users(username,display_name,salt,pass_hash,created_at) VALUES(?,?,?,?,?)')
-    .run(username, name, salt, hashPassword(password, salt), now());
-  const uid = Number(info.lastInsertRowid);
-  makeChat('private', null, uid, []); // "Saved Messages"
-  const token = newToken();
-  q('INSERT INTO tokens VALUES(?,?,?)').run(token, uid, now());
-  return { token, user: publicUser(userById(uid)) };
+route('GET', '/api/config', () => ({ bot_username: BOT_USERNAME, dev: !BOT_TOKEN }), { auth: false });
+
+route('POST', '/api/auth/request', async (ctx) => {
+  const phone = normPhone(ctx.body.phone);
+  if (phone.length < 8) throw bad('Введите номер полностью');
+  await sendLoginCode(phone);
+  return { ok: true, is_new: !userByPhone(phone) };
 }, { auth: false });
 
-route('POST', '/api/login', (ctx) => {
-  const u = q('SELECT * FROM users WHERE username=?').get(String(ctx.body.username || ''));
-  const ok = u && crypto.timingSafeEqual(Buffer.from(hashPassword(String(ctx.body.password || ''), u.salt), 'hex'), Buffer.from(u.pass_hash, 'hex'));
-  if (!ok) throw new HttpError(401, 'wrong username or password');
+route('POST', '/api/auth/verify', (ctx) => {
+  const phone = normPhone(ctx.body.phone);
+  const code = String(ctx.body.code || '').replace(/\D/g, '');
+  const row = db.prepare('SELECT * FROM codes WHERE phone=?').get(phone);
+  if (!row || row.expires_at < now()) throw bad('Код истёк или не запрашивался. Запросите новый.');
+  let user = userByPhone(phone);
+  const name = String(ctx.body.display_name || '').trim().slice(0, 64);
+  if (!user && !name) throw bad('Введите имя');
+  if (row.attempts >= 5) { db.prepare('DELETE FROM codes WHERE phone=?').run(phone); throw bad('Слишком много попыток. Запросите новый код.'); }
+  const a = Buffer.from(codeHash(phone, code, row.salt), 'hex'), b = Buffer.from(row.code_hash, 'hex');
+  if (!crypto.timingSafeEqual(a, b)) {
+    db.prepare('UPDATE codes SET attempts=attempts+1 WHERE phone=?').run(phone);
+    throw new HttpError(401, 'Неверный код');
+  }
+  db.prepare('DELETE FROM codes WHERE phone=?').run(phone);
+  if (!user) user = createUserForPhone(phone, name);
   const token = newToken();
-  q('INSERT INTO tokens VALUES(?,?,?)').run(token, u.id, now());
-  return { token, user: publicUser(u) };
+  q('INSERT INTO tokens VALUES(?,?,?)').run(token, user.id, now());
+  return { token, user: meView(user) };
 }, { auth: false });
 
 route('POST', '/api/logout', (ctx) => { q('DELETE FROM tokens WHERE token=?').run(ctx.token); return { ok: true }; });
-route('GET', '/api/me', (ctx) => ({ user: publicUser(userById(ctx.userId)) }));
+route('GET', '/api/me', (ctx) => ({ user: meView(userById(ctx.userId)) }));
 route('PUT', '/api/me', (ctx) => {
-  const { display_name, bio } = ctx.body;
+  const { display_name, bio, username } = ctx.body;
   if (display_name !== undefined) {
     const n = String(display_name).trim().slice(0, 64);
     if (!n) throw bad('display_name empty');
     q('UPDATE users SET display_name=? WHERE id=?').run(n, ctx.userId);
   }
+  if (username !== undefined) {
+    if (!/^[a-zA-Z][a-zA-Z0-9_]{2,31}$/.test(username)) throw bad('username: 3-32 chars, letters/digits/_, starts with a letter');
+    const taken = q('SELECT id FROM users WHERE username=?').get(username);
+    if (taken && taken.id !== ctx.userId) throw new HttpError(409, 'username taken');
+    q('UPDATE users SET username=? WHERE id=?').run(username, ctx.userId);
+  }
   if (bio !== undefined) q('UPDATE users SET bio=? WHERE id=?').run(String(bio).slice(0, 200), ctx.userId);
-  return { user: publicUser(userById(ctx.userId)) };
+  return { user: meView(userById(ctx.userId)) };
 });
 
 route('GET', '/api/users/search', (ctx) => {
@@ -515,7 +667,7 @@ const attempts = new Map();
 function rateLimit(ip) {
   const t = now(), a = (attempts.get(ip) || []).filter((x) => t - x < 60_000);
   a.push(t); attempts.set(ip, a);
-  if (a.length > 20) throw new HttpError(429, 'too many attempts, try later');
+  if (a.length > AUTH_RATE_LIMIT) throw new HttpError(429, 'too many attempts, try later');
 }
 
 const server = http.createServer(async (req, res) => {
@@ -552,6 +704,14 @@ const server = http.createServer(async (req, res) => {
       return serveFile(req, res, fm[1], a.userId);
     }
 
+    if (req.method === 'POST' && url.pathname === TG_PATH) {
+      if (BOT_TOKEN && req.headers['x-telegram-bot-api-secret-token'] !== TG_SECRET) throw new HttpError(403, 'forbidden');
+      const update = await readJson(req);
+      json(res, 200, { ok: true });
+      handleUpdate(update).catch((e) => console.error('bot error', e.message));
+      return;
+    }
+
     for (const r of routes) {
       if (r.method !== req.method) continue;
       const m = r.re.exec(url.pathname);
@@ -562,7 +722,7 @@ const server = http.createServer(async (req, res) => {
         const a = authenticate(req, url);
         if (!a) throw new HttpError(401, 'unauthorized');
         Object.assign(ctx, a);
-      } else rateLimit(req.socket.remoteAddress || '?');
+      } else if (url.pathname.startsWith('/api/auth/')) rateLimit(req.socket.remoteAddress || '?');
       if (!r.raw && req.method !== 'GET' && req.method !== 'DELETE') ctx.body = await readJson(req);
       return json(res, 200, await r.handler(ctx, req));
     }
@@ -575,6 +735,9 @@ const server = http.createServer(async (req, res) => {
 });
 
 if (require.main === module) {
-  server.listen(PORT, () => console.log(`Messenger server listening on :${PORT}, data in ${DATA_DIR}`));
+  server.listen(PORT, () => {
+    console.log(`Messenger server listening on :${PORT}, data in ${DATA_DIR}`);
+    initBot().catch((e) => console.error('initBot failed', e.message));
+  });
 }
-module.exports = { server };
+module.exports = { server, handleUpdate, outbox };

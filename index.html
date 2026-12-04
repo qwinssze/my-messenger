@@ -95,14 +95,15 @@ input,textarea{font:inherit}
 <div id="app">
   <div id="login" class="hidden">
     <div class="logo">✈</div>
-    <h2 id="l-title" style="margin:0 0 10px">Вход</h2>
+    <h2 id="l-title" style="margin:0 0 10px">Вход по номеру</h2>
     <input id="l-server" placeholder="Адрес сервера" autocomplete="off">
-    <input id="l-user" placeholder="Логин" autocomplete="username">
-    <input id="l-name" placeholder="Имя" class="hidden">
-    <input id="l-pass" type="password" placeholder="Пароль" autocomplete="current-password">
-    <button class="btn" id="l-go">Войти</button>
+    <input id="l-phone" type="tel" placeholder="Виртуальный номер из бота" autocomplete="off">
+    <input id="l-code" inputmode="numeric" placeholder="Код из бота" class="hidden" autocomplete="one-time-code">
+    <input id="l-name" placeholder="Ваше имя" class="hidden">
+    <button class="btn" id="l-go">Получить код</button>
     <div class="err" id="l-err"></div>
-    <button class="link" id="l-sw">Нет аккаунта? Зарегистрироваться</button>
+    <div class="sub" id="l-hint" style="margin-top:6px"></div>
+    <button class="link hidden" id="l-back">← Изменить номер</button>
   </div>
   <div id="side" class="hidden">
     <header><h1 id="side-t">Чаты</h1>
@@ -164,27 +165,50 @@ const canPost=c=>c.type!=='channel'||c.role==='owner'||c.role==='admin';
 const pv=m=>!m?'Нет сообщений':({photo:'🖼 '+(m.text||'Фото'),file:'📎 '+(m.file?.name||'Файл'),voice:'🎤 Голосовое сообщение'}[m.kind]||m.text);
 const chatById=id=>S.chats.find(c=>c.id===id);
 
-// ---------- auth ----------
+// ---------- auth (virtual number + code from the Telegram bot) ----------
+let step=0;
+function setStep(n,isNew){
+  step=n;
+  $('#l-code').classList.toggle('hidden',n===0);$('#l-name').classList.toggle('hidden',!(n===1&&isNew));
+  $('#l-phone').disabled=n===1;$('#l-back').classList.toggle('hidden',n===0);
+  $('#l-go').textContent=n===0?'Получить код':'Войти';$('#l-err').textContent='';
+  if(n===1)$('#l-code').focus();
+}
+async function loadHint(){
+  try{
+    S.base=$('#l-server').value.trim().replace(/\/+$/,'');S.token=null;
+    const c=await api('GET','/api/config');
+    $('#l-hint').innerHTML=c.bot_username
+      ?`Нет номера? Получите его в боте <a href="https://t.me/${esc(c.bot_username)}" target="_blank">@${esc(c.bot_username)}</a>: бесплатно, один номер на аккаунт Telegram. Код для входа бот пришлёт туда же.`
+      :'Бот на сервере не настроен (нет BOT_TOKEN).';
+  }catch{$('#l-hint').textContent=''}
+}
 function showLogin(){
   closeStream();
   for(const s of['#side','#main'])$(s).classList.add('hidden');
   $('#login').classList.remove('hidden');
   $('#l-server').value=ls.get('base')||defServer();
+  setStep(0);loadHint();
 }
-$('#l-sw').onclick=()=>{S.register=!S.register;$('#l-title').textContent=S.register?'Регистрация':'Вход';$('#l-go').textContent=S.register?'Создать аккаунт':'Войти';$('#l-name').classList.toggle('hidden',!S.register);$('#l-sw').textContent=S.register?'Уже есть аккаунт? Войти':'Нет аккаунта? Зарегистрироваться'};
+$('#l-server').addEventListener('change',loadHint);
+$('#l-back').onclick=()=>setStep(0);
 $('#l-go').onclick=async()=>{
   $('#l-err').textContent='';$('#l-go').disabled=true;
   try{
     S.base=$('#l-server').value.trim().replace(/\/+$/,'');S.token=null;
-    const body={username:$('#l-user').value.trim(),password:$('#l-pass').value};
-    if(S.register)body.display_name=$('#l-name').value.trim()||body.username;
-    const r=await api('POST',S.register?'/api/register':'/api/login',body);
-    S.token=r.token;ls.set('token',r.token);ls.set('base',S.base);
-    await start();
+    const phone=$('#l-phone').value.trim();
+    if(step===0){
+      const r=await api('POST','/api/auth/request',{phone});
+      setStep(1,r.is_new);toast('Код отправлен вам в Telegram-бота');
+    }else{
+      const r=await api('POST','/api/auth/verify',{phone,code:$('#l-code').value.trim(),display_name:$('#l-name').value.trim()});
+      S.token=r.token;ls.set('token',r.token);ls.set('base',S.base);
+      await start();
+    }
   }catch(e){$('#l-err').textContent=e.message==='Failed to fetch'?'Сервер недоступен':e.message}
   $('#l-go').disabled=false;
 };
-['#l-user','#l-pass','#l-name','#l-server'].forEach(s=>$(s).addEventListener('keydown',e=>{if(e.key==='Enter')$('#l-go').click()}));
+['#l-phone','#l-code','#l-name','#l-server'].forEach(s=>$(s).addEventListener('keydown',e=>{if(e.key==='Enter')$('#l-go').click()}));
 function logout(silent){
   if(!silent)api('POST','/api/logout',{}).catch(()=>{});
   ls.del('token');S.token=null;S.me=null;S.chats=[];S.msgs={};S.cur=null;showLogin();
@@ -397,8 +421,8 @@ function forwardDlg(msgId){
 }
 
 $('#b-prof').onclick=()=>{
-  dlg(`<h3>Профиль @${esc(S.me.username)}</h3><input id="p-n" value="${esc(S.me.display_name)}" placeholder="Имя"><input id="p-b" value="${esc(S.me.bio)}" placeholder="О себе"><button class="btn" id="p-s">Сохранить</button>`);
-  $('#p-s').onclick=async()=>{try{S.me=(await api('PUT','/api/me',{display_name:$('#p-n').value,bio:$('#p-b').value})).user;S.users[S.me.id]=S.me;closeDlg()}catch(e){toast(e.message)}};
+  dlg(`<h3>Профиль</h3><div class="sub">Ваш номер (видите только вы): <b>${esc(S.me.phone||'')}</b></div><input id="p-n" value="${esc(S.me.display_name)}" placeholder="Имя"><input id="p-u" value="${esc(S.me.username)}" placeholder="Публичное имя @username"><input id="p-b" value="${esc(S.me.bio)}" placeholder="О себе"><button class="btn" id="p-s">Сохранить</button>`);
+  $('#p-s').onclick=async()=>{try{S.me=(await api('PUT','/api/me',{display_name:$('#p-n').value,username:$('#p-u').value.trim(),bio:$('#p-b').value})).user;S.users[S.me.id]=S.me;closeDlg()}catch(e){toast(e.message)}};
 };
 
 $('#b-new').onclick=()=>{
